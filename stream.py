@@ -2,6 +2,7 @@
 """Ace Scan todo-en-uno: listas .m3u8 + proxy /ace y /webui en un solo puerto."""
 import argparse
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -19,6 +20,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -38,6 +42,10 @@ ENGINE_URL = os.environ.get("ACE_ENGINE_URL", f"{ENGINE_ORIGIN}/webui/api/servic
 HTTP_BIND = os.environ.get("ACE_HTTP_BIND", "0.0.0.0")
 HTTP_PORT = int(os.environ.get("ACE_HTTP_PORT", "8080"))
 
+PROXY_TIMEOUT = float(os.environ.get("ACE_PROXY_TIMEOUT", "180"))
+PROXY_RETRIES = int(os.environ.get("ACE_PROXY_RETRIES", "3"))
+GRACE_SECONDS = float(os.environ.get("ACE_GRACE_SECONDS", "5"))
+
 ACE_HASH_RE = re.compile(
     r"(?:acestream://([a-f0-9]{40})"
     r"|https?://[^/\s:]+:\d+/ace/(?:getstream|manifest\.m3u8)\?id=([a-f0-9]{40})"
@@ -45,25 +53,36 @@ ACE_HASH_RE = re.compile(
     re.IGNORECASE,
 )
 HOST_6878_RE = re.compile(r"https?://(?:127\.0\.0\.1|localhost|[^/\s:]+):6878", re.IGNORECASE)
+URI_RE = re.compile(r'URI="([^"]+)"')
+HOST_HEADER_RE = re.compile(r"[A-Za-z0-9.\-]+(:\d+)?|\[[0-9a-fA-F:]+\](:\d+)?")
 
-STOP = False
+STOP = threading.Event()
 ACTIVE_BASE = DEFAULT_BASE
+TRANSCODE = os.environ.get("ACE_TRANSCODE", "1") != "0"
+NOMBRES_LISTAS = ("todos.m3u8", "ace.m3u8", "normales.m3u8", "eventos.m3u8")
+
+SESSION_LOCK = threading.Lock()
+ACTIVE_SESSIONS: dict[str, dict] = {}
+HAY_SESIONES = threading.Event()
+LOG_LOCK = threading.Lock()
+SSL_CTX = ssl.create_default_context()
+DESCARGAS_PARALELAS = 8
 
 
 def handle_sig(_signum, _frame):
-    global STOP
-    STOP = True
+    STOP.set()
 
 
 def log(nivel: str, msg: str) -> None:
-    os.makedirs(LOGS, exist_ok=True)
     linea = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [{nivel}] {msg}"
-    print(linea, flush=True)
-    try:
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(linea + "\n")
-    except OSError:
-        pass
+    with LOG_LOCK:
+        print(linea, flush=True)
+        try:
+            os.makedirs(LOGS, exist_ok=True)
+            with open(LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(linea + "\n")
+        except OSError:
+            pass
 
 
 def lock_path() -> str:
@@ -94,7 +113,6 @@ def es_este_script(pid: int) -> bool:
             partes = f.read().split(b"\0")
     except OSError:
         return False
-    # Se reconoce por los argumentos, se llame como se llame el archivo
     return all(x in partes for x in (b"--foreground", b"--interval", b"--config")) and any(
         x.endswith(b".py") for x in partes
     )
@@ -107,6 +125,14 @@ def ip_local() -> str:
             return sk.getsockname()[0]
     except OSError:
         return "127.0.0.1"
+
+
+def check_motor() -> bool:
+    try:
+        with urllib.request.urlopen(ENGINE_URL, timeout=4) as r:
+            return r.status == 200
+    except Exception:
+        return False
 
 
 def arrancar_motor() -> None:
@@ -129,14 +155,20 @@ def arrancar_motor() -> None:
         return
     os.makedirs(LOGS, exist_ok=True)
     with open(os.path.join(LOGS, "motor.log"), "a") as salida:
-        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=salida,
-                         stderr=salida, start_new_session=True)
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=salida,
+            stderr=salida,
+            start_new_session=True,
+        )
     log("INFO", "Arrancando motor AceStream (puede tardar 1 minuto)")
     for _ in range(90):
         if check_motor():
             log("OK", "Motor AceStream listo")
             return
-        time.sleep(1)
+        if STOP.wait(1):
+            return
     log("WARN", "El motor no responde, revisa logs/motor.log")
 
 
@@ -144,7 +176,6 @@ def daemonizar_si_hace_falta(args) -> None:
     if args.foreground or os.environ.get("ACE_BG_CHILD") == "1":
         return
 
-    # Cierra cualquier instancia anterior, aunque ace.pid ya no apunte a ella
     for prev_pid in [int(d) for d in os.listdir("/proc") if d.isdigit()]:
         if prev_pid == os.getpid() or not es_este_script(prev_pid):
             continue
@@ -201,14 +232,16 @@ def daemonizar_si_hace_falta(args) -> None:
 
 
 def http_get(url: str, timeout: int = 20):
-    ctx = ssl.create_default_context()
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "ace-scan/1.0", "Cache-Control": "no-cache"},
+        headers={"User-Agent": "ace-scan/1.0", "Cache-Control": "no-cache", "Accept-Encoding": "gzip"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
-            return r.read().decode("utf-8", errors="replace")
+        with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as r:
+            datos = r.read()
+            if r.headers.get("Content-Encoding", "").lower() == "gzip":
+                datos = gzip.decompress(datos)
+            return datos.decode("utf-8", errors="replace")
     except Exception as e:
         log("WARN", f"{url}: {e}")
         return None
@@ -286,14 +319,6 @@ def asegurar_tailscale(base_override: str) -> str:
     return base
 
 
-def check_motor() -> bool:
-    try:
-        with urllib.request.urlopen(ENGINE_URL, timeout=4) as r:
-            return r.status == 200
-    except Exception:
-        return False
-
-
 def normalizar_url_canal(u: str, base: str, hls: bool) -> tuple[str, bool]:
     """Devuelve (url_limpia, es_ace)."""
     m = ACE_HASH_RE.search(u)
@@ -309,6 +334,16 @@ def base_scan_collect(cfg: dict, base: str, hls: bool):
     ace_entries, normal_entries, evento_entries, todos_entries = [], [], [], []
     had_warnings = False
 
+    # Descarga todas las listas a la vez (cada URL una sola vez); el orden no cambia.
+    urls = list(dict.fromkeys(
+        item["url"]
+        for sec in ("listas_reproduccion", "agenda_eventos")
+        for item in cfg.get(sec, [])
+        if item.get("url")
+    ))
+    with ThreadPoolExecutor(max_workers=DESCARGAS_PARALELAS) as pool:
+        descargas = dict(zip(urls, pool.map(http_get, urls)))
+
     for sec in ("listas_reproduccion", "agenda_eventos"):
         for item in cfg.get(sec, []):
             nombre = item.get("nombre", "")
@@ -316,7 +351,7 @@ def base_scan_collect(cfg: dict, base: str, hls: bool):
             tipo = item.get("tipo", "m3u")
             if not url:
                 continue
-            raw = http_get(url)
+            raw = descargas[url]
             if not raw:
                 had_warnings = True
                 continue
@@ -369,8 +404,119 @@ def guardar_atomico(nombre: str, contenido: str, had_warnings: bool) -> None:
     log("OK", f"{nombre}: {antes} -> {nuevos}")
 
 
+def clave_sesion(path: str, consulta: str) -> str:
+    params = urllib.parse.parse_qs(consulta)
+    canal = (params.get("id") or params.get("infohash") or [""])[0].lower()
+    pid = (params.get("pid") or [""])[0]
+    if canal:
+        return f"{canal}:{pid}"
+    m = re.search(r"/(?:c|m)/([^/]+)/", path)
+    return m.group(1).lower() if m else path
+
+
+def tocar_sesion(ruta: str, keepalive_url: str | None = None) -> None:
+    path, _, consulta = ruta.partition("?")
+    clave = clave_sesion(path, consulta)
+    now = time.monotonic()
+    with SESSION_LOCK:
+        entry = ACTIVE_SESSIONS.get(clave)
+        if entry is None:
+            entry = {
+                "last_seen": now,
+                "ruta": ruta,
+                "keepalive_url": keepalive_url,
+                "grace_started": None,
+            }
+            ACTIVE_SESSIONS[clave] = entry
+        else:
+            entry["last_seen"] = now
+            entry["ruta"] = ruta
+            if keepalive_url:
+                entry["keepalive_url"] = keepalive_url
+            entry["grace_started"] = None
+        HAY_SESIONES.set()
+
+
+def limpiar_sesiones_loop() -> None:
+    """Mantiene una ventana de gracia de GRACE_SECONDS tras salir antes de soltar la sesion."""
+    while not STOP.is_set():
+        HAY_SESIONES.wait()
+        if STOP.wait(1):
+            break
+        now = time.monotonic()
+        expiradas = []
+        sondas = []
+        with SESSION_LOCK:
+            for clave, entry in list(ACTIVE_SESSIONS.items()):
+                idle = now - entry["last_seen"]
+                if idle <= GRACE_SECONDS:
+                    if entry.get("keepalive_url"):
+                        sondas.append((clave, entry["keepalive_url"]))
+                else:
+                    if entry["grace_started"] is None:
+                        entry["grace_started"] = now
+                    if now - entry["grace_started"] >= 2.0:
+                        expiradas.append(clave)
+            for clave in expiradas:
+                ACTIVE_SESSIONS.pop(clave, None)
+            if not ACTIVE_SESSIONS:
+                HAY_SESIONES.clear()
+
+        for clave, url in sondas:
+            try:
+                with urllib.request.urlopen(url, timeout=3) as r:
+                    r.read(256)
+            except Exception:
+                pass
+        for clave in expiradas:
+            log("INFO", f"Sesion expirada tras gracia de {GRACE_SECONDS:.0f}s: {clave}")
+
+
+def poner_pid(path: str, consulta: str) -> str:
+    """Un pid por emision para que el motor no pare una al abrir otra."""
+    params = urllib.parse.parse_qs(consulta)
+    if "pid" in params:
+        return consulta
+    if path.endswith(".m3u8"):
+        canal = (params.get("id") or params.get("infohash") or [""])[0].lower()
+        pid = hashlib.sha1(canal.encode()).hexdigest()[:16]
+    else:
+        pid = uuid.uuid4().hex[:16]
+    return f"{consulta}&pid={pid}" if consulta else f"pid={pid}"
+
+
+def ruta_proxy(url: str, origen: str) -> str:
+    """Convierte una URL del motor en una ruta relativa que pasa por este proxy."""
+    p = urllib.parse.urlsplit(urllib.parse.urljoin(origen, url))
+    if p.hostname not in ("127.0.0.1", "localhost", "0.0.0.0", ENGINE_HOST) and p.port != ENGINE_PORT:
+        return url
+    return p.path + (f"?{p.query}" if p.query else "")
+
+
+def reescribir_hls(texto: str, origen: str) -> str:
+    lineas = []
+    for linea in texto.splitlines():
+        linea = linea.strip()
+        if linea.startswith("#"):
+            if 'URI="' in linea:
+                linea = URI_RE.sub(lambda m: f'URI="{ruta_proxy(m.group(1), origen)}"', linea)
+        elif linea:
+            linea = ruta_proxy(linea, origen)
+        lineas.append(linea)
+    return "\n".join(lineas) + "\n"
+
+
+@lru_cache(maxsize=16)
+def leer_lista(ruta: str, _marca: tuple, viejo: bytes, nuevo: bytes) -> bytes:
+    """Lee y adapta una lista una sola vez mientras el archivo no cambie."""
+    with open(ruta, "rb") as f:
+        cuerpo = f.read()
+    return cuerpo if viejo == nuevo else cuerpo.replace(viejo, nuevo)
+
+
 class ProxyListasHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     def log_message(self, format, *args):
         return
@@ -390,7 +536,7 @@ class ProxyListasHandler(BaseHTTPRequestHandler):
     def _base_peticion(self) -> str:
         """Los enlaces salen con la misma direccion por la que se pide la lista."""
         host = self.headers.get("Host", "")
-        if not re.fullmatch(r"[A-Za-z0-9.\-]+(:\d+)?|\[[0-9a-fA-F:]+\](:\d+)?", host):
+        if not HOST_HEADER_RE.fullmatch(host):
             return ACTIVE_BASE
         https = host.split(":")[0].endswith(".ts.net") or self.headers.get("X-Forwarded-Proto") == "https"
         return f"{'https' if https else 'http'}://{host}"
@@ -401,31 +547,34 @@ class ProxyListasHandler(BaseHTTPRequestHandler):
     def do_GET(self, head_only: bool = False):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
-        qs = f"?{parsed.query}"
 
-        # Listas .m3u8 (sin index.html ni ninguna otra pagina)
         nombre = path.lstrip("/")
         if nombre in NOMBRES_LISTAS:
             try:
-                with open(os.path.join(LISTAS, nombre), "rb") as f:
-                    cuerpo = f.read()
+                archivo = os.path.join(LISTAS, nombre)
+                st = os.stat(archivo)
+                cuerpo = leer_lista(
+                    archivo,
+                    (st.st_ino, st.st_mtime_ns, st.st_size),
+                    f"{ACTIVE_BASE}/ace/".encode(),
+                    f"{self._base_peticion()}/ace/".encode(),
+                )
             except OSError:
                 self._responder(503, b"Lista aun no generada\n", "text/plain", head_only)
                 return
-            cuerpo = cuerpo.replace(
-                f"{ACTIVE_BASE}/ace/".encode(), f"{self._base_peticion()}/ace/".encode()
-            )
             self._responder(200, cuerpo, "application/vnd.apple.mpegurl", head_only)
             return
 
-        # Proxy hacia el motor AceStream
         if path.startswith(("/ace/", "/content/", "/hls/c/", "/hls/m/")) and ".." not in path:
             consulta = parsed.query
             if path == "/ace/manifest.m3u8" and TRANSCODE and "transcode_" not in consulta:
-                consulta += "&transcode_audio=1"
+                consulta = f"{consulta}&transcode_audio=1" if consulta else "transcode_audio=1"
             if path in ("/ace/manifest.m3u8", "/ace/getstream"):
                 consulta = poner_pid(path, consulta)
-            self._proxy(path + (f"?{consulta}" if consulta else ""), head_only)
+            ruta = path + (f"?{consulta}" if consulta else "")
+            keepalive = ENGINE_ORIGIN + ruta if path == "/ace/manifest.m3u8" else None
+            tocar_sesion(ruta, keepalive_url=keepalive)
+            self._proxy(ruta, head_only)
             return
 
         self._responder(404, b"No encontrado\n", "text/plain", head_only)
@@ -442,14 +591,31 @@ class ProxyListasHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
 
+    def _abrir_motor_con_reintentos(self, ruta: str, cabeceras: dict):
+        ultimo_err = None
+        for intento in range(1, PROXY_RETRIES + 1):
+            req = urllib.request.Request(ENGINE_ORIGIN + ruta, headers=cabeceras)
+            try:
+                return urllib.request.urlopen(req, timeout=PROXY_TIMEOUT)
+            except urllib.error.HTTPError as e:
+                if e.code in (502, 503, 504) and intento < PROXY_RETRIES:
+                    ultimo_err = e
+                    time.sleep(min(2.0 * intento, 5.0))
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as e:
+                ultimo_err = e
+                if intento < PROXY_RETRIES:
+                    time.sleep(min(2.0 * intento, 5.0))
+                    continue
+                raise ultimo_err
+
     def _proxy(self, ruta: str, head_only: bool):
-        # Las listas .m3u8 se piden al motor sin las cabeceras del reproductor (p. ej. Range)
         es_lista = ruta.split("?")[0].endswith(".m3u8")
         reenviar = () if es_lista else ("Range", "User-Agent")
         cabeceras = {h: self.headers[h] for h in reenviar if self.headers.get(h)}
-        req = urllib.request.Request(ENGINE_ORIGIN + ruta, headers=cabeceras)
         try:
-            r = urllib.request.urlopen(req, timeout=60)
+            r = self._abrir_motor_con_reintentos(ruta, cabeceras)
         except urllib.error.HTTPError as e:
             detalle = e.read(500)
             log("WARN", f"motor {ruta}: {e.code} {detalle!r}")
@@ -481,50 +647,11 @@ class ProxyListasHandler(BaseHTTPRequestHandler):
                 self._send_cors()
                 self.end_headers()
                 if not head_only:
-                    shutil.copyfileobj(r, self.wfile, 64 * 1024)
-            except OSError:
+                    # read1 entrega los datos en cuanto llegan, sin esperar a llenar 64 KB
+                    while bloque := r.read1(64 * 1024):
+                        self.wfile.write(bloque)
+            except (OSError, HTTPException):
                 self.close_connection = True
-
-
-TRANSCODE = os.environ.get("ACE_TRANSCODE", "1") != "0"
-
-
-def poner_pid(path: str, consulta: str) -> str:
-    """Un pid por emision para que el motor no pare una al abrir otra."""
-    params = urllib.parse.parse_qs(consulta)
-    if "pid" in params:
-        return consulta
-    if path.endswith(".m3u8"):
-        # HLS: mismo pid por canal, asi las recargas y varios espectadores comparten sesion
-        canal = (params.get("id") or params.get("infohash") or [""])[0].lower()
-        pid = hashlib.sha1(canal.encode()).hexdigest()[:16]
-    else:
-        # getstream: cada conexion es independiente
-        pid = uuid.uuid4().hex[:16]
-    return f"{consulta}&pid={pid}"
-
-
-def ruta_proxy(url: str, origen: str) -> str:
-    """Convierte una URL del motor en una ruta relativa que pasa por este proxy."""
-    p = urllib.parse.urlsplit(urllib.parse.urljoin(origen, url))
-    if p.hostname not in ("127.0.0.1", "localhost", "0.0.0.0", ENGINE_HOST) and p.port != ENGINE_PORT:
-        return url
-    return p.path + (f"?{p.query}" if p.query else "")
-
-
-def reescribir_hls(texto: str, origen: str) -> str:
-    lineas = []
-    for linea in texto.splitlines():
-        linea = linea.strip()
-        if linea.startswith("#"):
-            linea = re.sub(r'URI="([^"]+)"', lambda m: f'URI="{ruta_proxy(m.group(1), origen)}"', linea)
-        elif linea:
-            linea = ruta_proxy(linea, origen)
-        lineas.append(linea)
-    return "\n".join(lineas) + "\n"
-
-
-NOMBRES_LISTAS = ("todos.m3u8", "ace.m3u8", "normales.m3u8", "eventos.m3u8")
 
 
 def escanear(config_url: str, base: str, hls: bool) -> None:
@@ -559,7 +686,7 @@ def main() -> None:
     signal.signal(signal.SIGINT, handle_sig)
     signal.signal(signal.SIGTERM, handle_sig)
 
-    ThreadingHTTPServer.request_queue_size = 128  # muchas peticiones a la vez
+    ThreadingHTTPServer.request_queue_size = 128
     try:
         servidor = ThreadingHTTPServer((HTTP_BIND, HTTP_PORT), ProxyListasHandler)
     except OSError as e:
@@ -567,21 +694,21 @@ def main() -> None:
         sys.exit(1)
     servidor.daemon_threads = True
     threading.Thread(target=servidor.serve_forever, daemon=True).start()
+    threading.Thread(target=limpiar_sesiones_loop, daemon=True).start()
 
     base = asegurar_tailscale(args.base)
     arrancar_motor()
+    ip = ip_local()
     for nombre in NOMBRES_LISTAS:
-        log("OK", f"Local:     http://{ip_local()}:{HTTP_PORT}/{nombre}")
+        log("OK", f"Local:     http://{ip}:{HTTP_PORT}/{nombre}")
         log("OK", f"Tailscale: {base}/{nombre}")
 
-    while not STOP:
+    while not STOP.is_set():
         try:
             escanear(args.config, base, not args.no_hls)
         except Exception as e:
             log("ERR", f"Escaneo fallido: {e}")
-        limite = time.time() + max(60, args.interval)
-        while not STOP and time.time() < limite:
-            time.sleep(1)
+        STOP.wait(max(60, args.interval))
 
     servidor.shutdown()
     servidor.server_close()
