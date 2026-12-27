@@ -41,6 +41,14 @@ PROXY_TIMEOUT = float(os.environ.get("ACE_PROXY_TIMEOUT", "60"))
 PROXY_RETRIES = int(os.environ.get("ACE_PROXY_RETRIES", "2"))
 GRACE_SECONDS = float(os.environ.get("ACE_GRACE_SECONDS", "12"))
 
+ENGINE_MAX_CONCURRENCY = int(os.environ.get("ACE_ENGINE_MAX_CONCURRENCY", "6"))
+M3U8_TTL = float(os.environ.get("ACE_M3U8_TTL", "1.5"))
+SEG_TTL = float(os.environ.get("ACE_SEG_TTL", "8.0"))
+CACHE_MAX_BYTES = int(os.environ.get("ACE_CACHE_MAX_BYTES", str(512 * 1024 * 1024)))
+CACHE_MAX_ITEM_BYTES = int(os.environ.get("ACE_CACHE_MAX_ITEM_BYTES", str(4 * 1024 * 1024)))
+
+ENGINE_SEM = threading.Semaphore(max(1, ENGINE_MAX_CONCURRENCY))
+
 URI_RE = re.compile(r'URI="([^"]+)"')
 TRANSCODE_PARAM_RE = re.compile(r"(?:^|&)transcode_[^=&]*=[^&]*")
 
@@ -54,6 +62,51 @@ ACTIVE_SESSIONS: dict[str, dict] = {}
 HAY_SESIONES = threading.Event()
 LOG_LOCK = threading.Lock()
 LOCK_HANDLE = None
+
+
+class RamCache:
+    """Caché corta en RAM con TTL y límite total de memoria."""
+
+    def __init__(self, max_bytes: int):
+        self.max_bytes = max(0, max_bytes)
+        self.lock = threading.Lock()
+        self.bytes_used = 0
+        self.items: dict[str, tuple[float, int, str, bytes]] = {}
+
+    def get(self, key: str) -> tuple[int, str, bytes] | None:
+        if self.max_bytes <= 0:
+            return None
+        now = time.monotonic()
+        with self.lock:
+            item = self.items.get(key)
+            if not item:
+                return None
+            exp, status, ctype, data = item
+            if exp <= now:
+                self.bytes_used -= len(data)
+                del self.items[key]
+                return None
+            return status, ctype, data
+
+    def put(self, key: str, ttl: float, status: int, ctype: str, data: bytes) -> None:
+        size = len(data)
+        if ttl <= 0 or self.max_bytes <= 0 or size > CACHE_MAX_ITEM_BYTES or size > self.max_bytes:
+            return
+        exp = time.monotonic() + ttl
+        with self.lock:
+            old = self.items.pop(key, None)
+            if old:
+                self.bytes_used -= len(old[3])
+            while self.items and self.bytes_used + size > self.max_bytes:
+                oldest_key = min(self.items, key=lambda k: self.items[k][0])
+                _, _, _, old_data = self.items.pop(oldest_key)
+                self.bytes_used -= len(old_data)
+            if self.bytes_used + size <= self.max_bytes:
+                self.items[key] = (exp, status, ctype, data)
+                self.bytes_used += size
+
+
+RAM_CACHE = RamCache(CACHE_MAX_BYTES)
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
@@ -435,11 +488,15 @@ def limpiar_sesiones_loop() -> None:
                 HAY_SESIONES.clear()
 
         for _, url in sondas:
+            if not ENGINE_SEM.acquire(timeout=0.5):
+                continue
             try:
-                with urllib.request.urlopen(url, timeout=2.5) as r:
+                with urllib.request.urlopen(url, timeout=2.0) as r:
                     r.read(128)
             except Exception:
                 pass
+            finally:
+                ENGINE_SEM.release()
         for clave in expiradas:
             log("INFO", f"Sesion expirada tras gracia de {GRACE_SECONDS:.0f}s: {clave}")
 
@@ -625,14 +682,17 @@ def estadisticas_loop() -> None:
 def precarga_loop() -> None:
     """Mantiene calientes los canales marcados para que abran antes."""
     def pedir(cid: str) -> None:
-        consulta = f"id={cid}"
-        ruta = "/ace/manifest.m3u8?" + poner_pid("/ace/manifest.m3u8", consulta)
+        consulta = poner_pid("/ace/manifest.m3u8", f"id={cid}")
+        ruta = "/ace/manifest.m3u8?" + consulta
+        if not ENGINE_SEM.acquire(timeout=2.0):
+            return
         try:
-            # Mismo pid que usan los reproductores: comparten sesión en el motor
-            with urllib.request.urlopen(ENGINE_ORIGIN + ruta, timeout=30) as r:
+            with urllib.request.urlopen(ENGINE_ORIGIN + ruta, timeout=15) as r:
                 r.read()
         except Exception:
             pass
+        finally:
+            ENGINE_SEM.release()
 
     hilos: dict[str, threading.Thread] = {}
     while not STOP.wait(4):
@@ -741,7 +801,6 @@ def panel_get(h, parsed, head_only: bool) -> bool:
         if not hmac.compare_digest(dada.encode(), clave_lista().encode()):
             panel_responder(h, 403, b"Clave incorrecta\n", "text/plain", head_only)
             return True
-        # La lista usa la misma dirección por la que se pide (local o Funnel)
         host = h.headers.get("Host", "")
         if not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", host):
             host = f"127.0.0.1:{HTTP_PORT}"
@@ -786,7 +845,6 @@ def panel_post(h) -> None:
     if not panel_autorizado(h):
         panel_json(h, {"ok": False, "msg": "No autorizado"}, 401)
         return
-    # Cabecera propia: impide que otra web envíe órdenes usando tu sesión
     if h.headers.get("X-Panel") != "1":
         panel_json(h, {"ok": False, "msg": "Petición rechazada"}, 403)
         return
@@ -1005,45 +1063,99 @@ class ProxyAceHandler(BaseHTTPRequestHandler):
 
     def _proxy(self, ruta: str, head_only: bool):
         es_lista = ruta.split("?")[0].endswith(".m3u8")
+        tiene_range = bool(self.headers.get("Range"))
+        cache_key = ruta if not tiene_range else None
+
+        if cache_key:
+            hit = RAM_CACHE.get(cache_key)
+            if hit is not None:
+                status, tipo, cuerpo = hit
+                self._responder(status, cuerpo, tipo, head_only)
+                return
+
         reenviar = () if es_lista else ("Range", "User-Agent")
         cabeceras = {h: self.headers[h] for h in reenviar if self.headers.get(h)}
+
+        sem_timeout = 2.0 if es_lista else 8.0
+        if not ENGINE_SEM.acquire(timeout=sem_timeout):
+            self._responder(503, b"Motor ocupado (limite de concurrencia)\n", "text/plain", head_only)
+            return
+
         try:
-            r = self._abrir_motor_con_reintentos(ruta, cabeceras, es_lista)
-        except urllib.error.HTTPError as e:
-            detalle = e.read(500)
-            log("WARN", f"motor {ruta}: {e.code} {detalle!r}")
-            self._responder(e.code, detalle or b"Error del motor\n", "text/plain", head_only)
-            return
-        except Exception as e:
-            log("WARN", f"motor {ruta}: {e}")
-            self._responder(503, b"El motor AceStream no responde\n", "text/plain", head_only)
-            return
-
-        with r:
-            tipo = r.headers.get("Content-Type", "application/octet-stream")
             try:
-                if "mpegurl" in tipo.lower() or es_lista:
-                    texto = r.read().decode("utf-8", errors="replace")
-                    texto = reescribir_hls(texto, r.geturl())
-                    self._responder(
-                        r.status, texto.encode("utf-8"), "application/vnd.apple.mpegurl", head_only
-                    )
-                    return
+                r = self._abrir_motor_con_reintentos(ruta, cabeceras, es_lista)
+            except urllib.error.HTTPError as e:
+                detalle = e.read(500)
+                log("WARN", f"motor {ruta}: {e.code} {detalle!r}")
+                self._responder(e.code, detalle or b"Error del motor\n", "text/plain", head_only)
+                return
+            except Exception as e:
+                log("WARN", f"motor {ruta}: {e}")
+                self._responder(503, b"El motor AceStream no responde\n", "text/plain", head_only)
+                return
 
-                self.close_connection = True
-                self.send_response(r.status)
-                self.send_header("Content-Type", tipo)
-                for h in ("Content-Length", "Content-Range", "Accept-Ranges"):
-                    if r.headers.get(h):
-                        self.send_header(h, r.headers[h])
-                self.send_header("Connection", "close")
-                self._send_cors()
-                self.end_headers()
-                if not head_only:
-                    while bloque := r.read1(128 * 1024):
-                        self.wfile.write(bloque)
-            except (OSError, HTTPException):
-                self.close_connection = True
+            with r:
+                tipo = r.headers.get("Content-Type", "application/octet-stream")
+                try:
+                    if "mpegurl" in tipo.lower() or es_lista:
+                        texto = r.read().decode("utf-8", errors="replace")
+                        texto = reescribir_hls(texto, r.geturl())
+                        cuerpo = texto.encode("utf-8")
+                        if cache_key and not head_only and r.status == 200:
+                            RAM_CACHE.put(cache_key, M3U8_TTL, r.status, "application/vnd.apple.mpegurl", cuerpo)
+                        self._responder(r.status, cuerpo, "application/vnd.apple.mpegurl", head_only)
+                        return
+
+                    cl_hdr = r.headers.get("Content-Length")
+                    cl_val = int(cl_hdr) if (cl_hdr and cl_hdr.isdigit()) else None
+                    puede_cachear = (
+                        cache_key is not None
+                        and not head_only
+                        and r.status == 200
+                        and (cl_val is None or cl_val <= CACHE_MAX_ITEM_BYTES)
+                    )
+
+                    if puede_cachear:
+                        buf = bytearray()
+                        excedido = False
+                        while bloque := r.read1(128 * 1024):
+                            buf.extend(bloque)
+                            if len(buf) > CACHE_MAX_ITEM_BYTES:
+                                excedido = True
+                                break
+                        if not excedido:
+                            datos = bytes(buf)
+                            RAM_CACHE.put(cache_key, SEG_TTL, r.status, tipo, datos)
+                            self._responder(r.status, datos, tipo, False)
+                            return
+
+                        self.close_connection = True
+                        self.send_response(r.status)
+                        self.send_header("Content-Type", tipo)
+                        self.send_header("Connection", "close")
+                        self._send_cors()
+                        self.end_headers()
+                        self.wfile.write(buf)
+                        while bloque := r.read1(128 * 1024):
+                            self.wfile.write(bloque)
+                        return
+
+                    self.close_connection = True
+                    self.send_response(r.status)
+                    self.send_header("Content-Type", tipo)
+                    for h in ("Content-Length", "Content-Range", "Accept-Ranges"):
+                        if r.headers.get(h):
+                            self.send_header(h, r.headers[h])
+                    self.send_header("Connection", "close")
+                    self._send_cors()
+                    self.end_headers()
+                    if not head_only:
+                        while bloque := r.read1(128 * 1024):
+                            self.wfile.write(bloque)
+                except (OSError, HTTPException):
+                    self.close_connection = True
+        finally:
+            ENGINE_SEM.release()
 
 
 def main() -> None:
@@ -1056,7 +1168,6 @@ def main() -> None:
     ap.add_argument("--kill-conflict", action="store_true", help="cerrar proceso externo que ocupe el puerto")
     args = ap.parse_args()
 
-    # Panel: el puerto real y la clave (se muestra en la terminal, no en el log)
     globals()["HTTP_PORT"] = args.port
     clave = cargar_clave()
     if os.environ.get("ACE_BG_CHILD") != "1":
