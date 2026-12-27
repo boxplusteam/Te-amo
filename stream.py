@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Proxy /ace en RAM para AceStream en un solo puerto (sin transcodificación)."""
 import argparse
+import base64
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -25,7 +27,7 @@ LOGS = os.path.join(ROOT, "logs")
 LOG_FILE = os.path.join(LOGS, "ace.log")
 PID_FILE = os.path.join(LOGS, "ace.pid")
 
-DEFAULT_BASE = "https://parrot.tail3e60fc.ts.net"
+DEFAULT_BASE = ""  # la URL se detecta sola en cada PC
 
 ENGINE_HOST = os.environ.get("ACE_ENGINE_HOST", "127.0.0.1")
 ENGINE_PORT = int(os.environ.get("ACE_ENGINE_PORT", "6878"))
@@ -354,7 +356,7 @@ def asegurar_tailscale(base_override: str, port: int) -> str:
     except Exception:
         pass
 
-    base = f"https://{dns}" if dns else DEFAULT_BASE
+    base = f"https://{dns}" if dns else f"http://{ip_local()}:{port}"
     ACTIVE_BASE = base
 
     try:
@@ -482,6 +484,436 @@ def reescribir_hls(texto: str, origen: str) -> str:
     return "\n".join(lineas) + "\n"
 
 
+# ============================================================================
+#  PANEL IPTV (añadido): mismo puerto, en /panel
+# ============================================================================
+CANALES_FILE = os.path.join(ROOT, "canales.json")
+USUARIO_PANEL = "ACEXY"
+ID_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{40}(?![0-9a-fA-F])")
+MAX_PRECARGA = 2
+
+CANALES_LOCK = threading.Lock()
+CONEXIONES_LOCK = threading.Lock()
+CONEXIONES: dict[tuple, dict] = {}
+PRECARGA: set[str] = set()
+STATS = {"cpu": 0.0, "ram": 0.0, "ram_usada": 0.0, "ram_total": 0.0, "bajada": 0.0, "subida": 0.0}
+URL_CACHE = {"t": 0.0, "url": "", "funnel": False}
+CLAVE_PANEL = ""
+
+
+def cargar_clave() -> str:
+    global CLAVE_PANEL
+    CLAVE_PANEL = os.environ.get("ACE_PANEL_PASSWORD", "").strip() or "ACESTREAMPROXY"
+    return CLAVE_PANEL
+
+
+def clave_lista() -> str:
+    return hashlib.sha256(f"lista:{CLAVE_PANEL}".encode()).hexdigest()[:16]
+
+
+def leer_canales() -> list[dict]:
+    try:
+        with open(CANALES_FILE, encoding="utf-8") as f:
+            datos = json.load(f)
+        return [c for c in datos if isinstance(c, dict) and ID_RE.fullmatch(str(c.get("id", "")))]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def guardar_canales(canales: list[dict]) -> None:
+    tmp = CANALES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(canales, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, CANALES_FILE)
+
+
+def extraer_canales(texto: str, nombre_defecto: str = "") -> list[dict]:
+    """Saca canales de un ID suelto, enlaces acestream:// o una lista M3U."""
+    hallados, nombre = [], ""
+    for linea in texto.splitlines():
+        linea = linea.strip()
+        if linea.startswith("#EXTINF"):
+            sin_attr = re.sub(r'[\w-]+="[^"]*"', "", linea)
+            nombre = sin_attr.partition(",")[2].strip()
+            continue
+        m = ID_RE.search(linea)
+        if not m:
+            if linea and not linea.startswith("#"):
+                nombre = linea
+            continue
+        resto = linea[: m.start()].strip(" -|:;,\t")
+        if "://" in resto or resto.endswith("="):
+            resto = ""
+        cid = m.group(0).lower()
+        hallados.append({"id": cid, "nombre": (nombre_defecto or nombre or resto or f"Canal {cid[:8]}")[:120]})
+        nombre = ""
+    return hallados
+
+
+def url_publica() -> tuple[str, bool]:
+    """URL actual de Tailscale Funnel (se vuelve a leer cada 15 s por si cambia)."""
+    if time.monotonic() - URL_CACHE["t"] < 15:
+        return URL_CACHE["url"], URL_CACHE["funnel"]
+    url, funnel = "", False
+    try:
+        out = subprocess.check_output(["tailscale", "funnel", "status", "--json"], stderr=subprocess.DEVNULL, timeout=8)
+        datos = json.loads(out)
+        configs = [datos] + list((datos.get("Foreground") or {}).values())
+        for conf in configs:
+            permitidos = conf.get("AllowFunnel") or {}
+            for host, web in (conf.get("Web") or {}).items():
+                for ruta, h in (web.get("Handlers") or {}).items():
+                    destino = str(h.get("Proxy", "")).rstrip("/")
+                    if ruta == "/" and destino.endswith(f":{HTTP_PORT}") and permitidos.get(host):
+                        url = "https://" + host.removesuffix(":443")
+                        funnel = True
+    except Exception:
+        pass
+    if not url:
+        try:
+            out = subprocess.check_output(["tailscale", "status", "--json"], stderr=subprocess.DEVNULL, timeout=8)
+            dns = (json.loads(out).get("Self", {}).get("DNSName") or "").rstrip(".")
+            url = f"https://{dns}" if dns else ""
+        except Exception:
+            pass
+    URL_CACHE.update(t=time.monotonic(), url=url, funnel=funnel)
+    return url, funnel
+
+
+def _leer_cpu() -> tuple[int, int]:
+    with open("/proc/stat", encoding="ascii") as f:
+        v = [int(x) for x in f.readline().split()[1:9]]
+    return sum(v), v[3] + v[4]
+
+
+def _leer_red() -> tuple[int, int]:
+    rx = tx = 0
+    with open("/proc/net/dev", encoding="ascii") as f:
+        for linea in f.readlines()[2:]:
+            nombre, _, datos = linea.partition(":")
+            # Las interfaces virtuales contarían dos veces el mismo tráfico
+            if nombre.strip().startswith(("lo", "tailscale", "docker", "veth", "br-", "virbr", "CloudflareWARP", "warp", "tun", "wg")):
+                continue
+            v = datos.split()
+            rx += int(v[0])
+            tx += int(v[8])
+    return rx, tx
+
+
+def estadisticas_loop() -> None:
+    previo = None
+    while not STOP.is_set():
+        try:
+            actual = (_leer_cpu(), _leer_red(), time.monotonic())
+            with open("/proc/meminfo", encoding="ascii") as f:
+                mem = {l.split(":")[0]: int(l.split()[1]) for l in f}
+            total, libre = mem["MemTotal"], mem["MemAvailable"]
+            STATS.update(ram=100 * (total - libre) / total, ram_usada=(total - libre) / 1048576, ram_total=total / 1048576)
+            if previo:
+                (t0, i0), (rx0, tx0), m0 = previo
+                (t1, i1), (rx1, tx1), m1 = actual
+                if t1 > t0:
+                    STATS["cpu"] = 100 * (1 - (i1 - i0) / (t1 - t0))
+                STATS["bajada"] = max(0, rx1 - rx0) * 8 / 1e6 / (m1 - m0)
+                STATS["subida"] = max(0, tx1 - tx0) * 8 / 1e6 / (m1 - m0)
+            previo = actual
+        except (OSError, ValueError, KeyError, IndexError):
+            pass
+        STOP.wait(2)
+
+
+def precarga_loop() -> None:
+    """Mantiene calientes los canales marcados para que abran antes."""
+    def pedir(cid: str) -> None:
+        consulta = f"id={cid}"
+        ruta = "/ace/manifest.m3u8?" + poner_pid("/ace/manifest.m3u8", consulta)
+        try:
+            # Mismo pid que usan los reproductores: comparten sesión en el motor
+            with urllib.request.urlopen(ENGINE_ORIGIN + ruta, timeout=30) as r:
+                r.read()
+        except Exception:
+            pass
+
+    hilos: dict[str, threading.Thread] = {}
+    while not STOP.wait(4):
+        for cid in list(PRECARGA):
+            if cid not in hilos or not hilos[cid].is_alive():
+                hilos[cid] = threading.Thread(target=pedir, args=(cid,), daemon=True)
+                hilos[cid].start()
+
+
+def reiniciar_pc() -> tuple[bool, str]:
+    error = "No encuentro systemctl"
+    for cmd in (["systemctl", "reboot", "--no-ask-password"], ["sudo", "-n", "systemctl", "reboot"]):
+        try:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+            if r.returncode == 0:
+                return True, "Reiniciando el PC..."
+            error = (r.stderr or r.stdout).strip() or f"código {r.returncode}"
+        except (OSError, subprocess.TimeoutExpired) as e:
+            error = str(e)
+    return False, f"Sin permiso para reiniciar: {error}"
+
+
+def panel_autorizado(h: BaseHTTPRequestHandler) -> bool:
+    cabecera = h.headers.get("Authorization", "")
+    if cabecera.startswith("Basic "):
+        try:
+            usuario, _, clave = base64.b64decode(cabecera[6:]).decode("utf-8").partition(":")
+            if usuario == USUARIO_PANEL and hmac.compare_digest(clave.encode(), CLAVE_PANEL.encode()):
+                return True
+        except ValueError:
+            pass
+        time.sleep(1.5)  # frena los intentos de adivinar la clave
+    return False
+
+
+def panel_responder(h, estado: int, cuerpo: bytes, tipo: str, head_only=False, extra=()) -> None:
+    # Sin CORS a propósito: otras webs no deben poder leer el panel
+    try:
+        h.send_response(estado)
+        h.send_header("Content-Type", tipo)
+        h.send_header("Content-Length", str(len(cuerpo)))
+        h.send_header("Cache-Control", "no-store")
+        for k, v in extra:
+            h.send_header(k, v)
+        h.end_headers()
+        if not head_only:
+            h.wfile.write(cuerpo)
+    except (BrokenPipeError, ConnectionResetError):
+        h.close_connection = True
+
+
+def panel_json(h, datos: dict, estado: int = 200) -> None:
+    panel_responder(h, estado, json.dumps(datos).encode("utf-8"), "application/json; charset=utf-8")
+
+
+def registrar_conexion(h, parsed) -> None:
+    ip, via = h.client_address[0], "Red local"
+    reenviada = h.headers.get("X-Forwarded-For", "")
+    if ip == "127.0.0.1":
+        via = "Este PC"
+        if reenviada:  # Funnel entra por el propio PC y manda aquí la IP real
+            ip, via = reenviada.split(",")[0].strip()[:45], "Tailscale"
+    app = (h.headers.get("User-Agent") or "Desconocida")[:80]
+    params = urllib.parse.parse_qs(parsed.query)
+    canal = (params.get("id") or params.get("infohash") or [""])[0].lower()[:40]
+    ahora = time.monotonic()
+    with CONEXIONES_LOCK:
+        c = CONEXIONES.setdefault((ip, app), {"ip": ip, "app": app, "canal": "", "inicio": ahora, "abiertas": 0})
+        c.update(via=via, visto=ahora)
+        if canal:
+            c["canal"] = canal
+        c["abiertas"] += 1
+    h._conexion = (ip, app)
+
+
+def fin_conexion(h) -> None:
+    llave = getattr(h, "_conexion", None)
+    if llave is None:
+        return
+    h._conexion = None
+    with CONEXIONES_LOCK:
+        c = CONEXIONES.get(llave)
+        if c:
+            c["abiertas"] -= 1
+            c["visto"] = time.monotonic()
+
+
+def listar_conexiones() -> list[dict]:
+    ahora = time.monotonic()
+    nombres = {c["id"]: c.get("nombre", "") for c in leer_canales()}
+    with CONEXIONES_LOCK:
+        for llave, c in list(CONEXIONES.items()):
+            if c["abiertas"] <= 0 and ahora - c["visto"] > 30:
+                del CONEXIONES[llave]
+        return [{"ip": c["ip"], "via": c["via"], "app": c["app"],
+                 "canal": nombres.get(c["canal"]) or c["canal"],
+                 "segundos": int(ahora - c["inicio"])} for c in CONEXIONES.values()]
+
+
+def panel_get(h, parsed, head_only: bool) -> bool:
+    path = parsed.path
+    if path.startswith(("/ace/", "/content/", "/hls/c/", "/hls/m/")) and ".." not in path:
+        registrar_conexion(h, parsed)
+    if path == "/lista.m3u":
+        dada = urllib.parse.parse_qs(parsed.query).get("clave", [""])[0]
+        if not hmac.compare_digest(dada.encode(), clave_lista().encode()):
+            panel_responder(h, 403, b"Clave incorrecta\n", "text/plain", head_only)
+            return True
+        # La lista usa la misma dirección por la que se pide (local o Funnel)
+        host = h.headers.get("Host", "")
+        if not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", host):
+            host = f"127.0.0.1:{HTTP_PORT}"
+        nombre_host = host.rsplit(":", 1)[0]
+        esquema = "https" if nombre_host.endswith(".ts.net") or h.headers.get("X-Forwarded-Proto") == "https" else "http"
+        lineas = ["#EXTM3U"]
+        for c in leer_canales():
+            nombre = " ".join(str(c.get("nombre", "")).split())
+            lineas += [f"#EXTINF:-1,{nombre}", f"{esquema}://{host}/ace/manifest.m3u8?id={c['id']}"]
+        panel_responder(h, 200, ("\n".join(lineas) + "\n").encode("utf-8"), "audio/x-mpegurl; charset=utf-8", head_only)
+        return True
+    if path not in ("/", "/panel", "/api/estado"):
+        return False
+    if not panel_autorizado(h):
+        panel_responder(h, 401, b"Clave requerida\n", "text/plain", head_only,
+                        [("WWW-Authenticate", 'Basic realm="Panel IPTV", charset="UTF-8"')])
+        return True
+    if path != "/api/estado":
+        panel_responder(h, 200, PANEL_HTML.encode("utf-8"), "text/html; charset=utf-8", head_only)
+        return True
+    url, funnel = url_publica()
+    with SESSION_LOCK:
+        sesiones = len(ACTIVE_SESSIONS)
+    panel_responder(h, 200, json.dumps({
+        **STATS,
+        "motor": check_motor(),
+        "sesiones": sesiones,
+        "conexiones": listar_conexiones(),
+        "url": url,
+        "funnel": funnel,
+        "local": f"http://{ip_local()}:{HTTP_PORT}",
+        "clave_lista": clave_lista(),
+        "canales": leer_canales(),
+        "precarga": sorted(PRECARGA),
+    }).encode("utf-8"), "application/json; charset=utf-8", head_only)
+    return True
+
+
+def panel_post(h) -> None:
+    h.close_connection = True
+    path = urllib.parse.urlsplit(h.path).path
+    if not panel_autorizado(h):
+        panel_json(h, {"ok": False, "msg": "No autorizado"}, 401)
+        return
+    # Cabecera propia: impide que otra web envíe órdenes usando tu sesión
+    if h.headers.get("X-Panel") != "1":
+        panel_json(h, {"ok": False, "msg": "Petición rechazada"}, 403)
+        return
+    try:
+        largo = int(h.headers.get("Content-Length", "0"))
+        if not 0 <= largo <= 1_000_000:
+            raise ValueError
+        datos = json.loads(h.rfile.read(largo) or b"{}")
+        if not isinstance(datos, dict):
+            raise ValueError
+    except (ValueError, OSError):
+        panel_json(h, {"ok": False, "msg": "Datos no válidos (máx. 1 MB)"}, 400)
+        return
+
+    cid = str(datos.get("id", "")).lower()
+    try:
+        if path == "/api/anadir":
+            nuevos = extraer_canales(str(datos.get("texto", "")), str(datos.get("nombre", "")).strip())
+            with CANALES_LOCK:
+                canales = leer_canales()
+                vistos = {c["id"] for c in canales}
+                total = 0
+                for c in nuevos:
+                    if c["id"] not in vistos:
+                        vistos.add(c["id"])
+                        canales.append(c)
+                        total += 1
+                guardar_canales(canales)
+            panel_json(h, {"ok": bool(nuevos), "msg": f"{total} canales añadidos" if nuevos else "No encuentro ningún ID de 40 caracteres"})
+        elif path == "/api/quitar":
+            with CANALES_LOCK:
+                guardar_canales([c for c in leer_canales() if c["id"] != cid])
+            PRECARGA.discard(cid)
+            panel_json(h, {"ok": True, "msg": "Canal quitado"})
+        elif path == "/api/precarga" and ID_RE.fullmatch(cid):
+            if cid in PRECARGA:
+                PRECARGA.discard(cid)
+                panel_json(h, {"ok": True, "msg": "Precarga desactivada"})
+            elif len(PRECARGA) >= MAX_PRECARGA:
+                panel_json(h, {"ok": False, "msg": f"Máximo {MAX_PRECARGA} canales en precarga"})
+            else:
+                PRECARGA.add(cid)
+                panel_json(h, {"ok": True, "msg": "Precarga activada"})
+        elif path == "/api/reiniciar":
+            log("WARN", "Reinicio del PC pedido desde el panel")
+            ok, msg = reiniciar_pc()
+            log("OK" if ok else "ERR", msg)
+            panel_json(h, {"ok": ok, "msg": msg})
+        else:
+            panel_json(h, {"ok": False, "msg": "No encontrado"}, 404)
+    except OSError as e:
+        log("ERR", f"Panel: {e}")
+        panel_json(h, {"ok": False, "msg": f"Error: {e}"}, 500)
+
+
+PANEL_HTML = """<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Panel IPTV</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#fff;color:#000;font:15px system-ui,sans-serif}
+header{background:#000;color:#ffd400;padding:14px;border-bottom:6px solid #ffd400}
+h1{max-width:900px;margin:auto;font-size:21px}h2{font-size:16px;margin:0 0 10px}
+main{max-width:900px;margin:auto;padding:14px;display:grid;gap:12px}
+section,.stats div{border:2px solid #000;border-radius:12px;padding:14px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
+.stats small{display:block}.stats b{font-size:22px}
+button{background:#ffd400;color:#000;border:2px solid #000;border-radius:8px;padding:9px 14px;cursor:pointer;font:inherit;font-weight:600}
+button.negro{background:#000;color:#ffd400}
+.fila{display:flex;flex-wrap:wrap;gap:8px}
+code{overflow-wrap:anywhere;background:#ffd400;padding:1px 5px;border-radius:4px}
+.con{border-top:1px solid #000;padding:10px 0;overflow-wrap:anywhere}
+#msg{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:#000;color:#ffd400;padding:10px 16px;border-radius:8px;display:none;max-width:92%}
+</style></head><body>
+<header><h1>Panel IPTV</h1></header><main>
+<div class="stats">
+<div><small>Motor AceStream</small><b id="motor">...</b></div>
+<div><small>CPU</small><b id="cpu">...</b></div>
+<div><small>RAM</small><b id="ram">...</b><small id="ramgb"></small></div>
+<div><small>Bajada Mbps</small><b id="bajada">...</b></div>
+<div><small>Subida Mbps</small><b id="subida">...</b></div>
+<div><small>Conexiones</small><b id="total">...</b></div>
+</div>
+<section><h2>Conexiones activas</h2><div id="lista"></div></section>
+<section><h2>Servidor</h2>
+<p>Tailscale: <code id="url">...</code><br><small id="funnel"></small></p>
+<p>Red local: <code id="local">...</code></p>
+<div class="fila"><button id="cUrl">Copiar URL</button><button class="negro" id="reiniciar">Reiniciar PC</button></div>
+</section>
+</main><div id="msg"></div>
+<script>
+const $=i=>document.getElementById(i);
+let E={};
+function aviso(t){$('msg').textContent=t;$('msg').style.display='block';clearTimeout(aviso.t);aviso.t=setTimeout(()=>$('msg').style.display='none',4000)}
+function copiar(t){
+ if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(t).then(()=>aviso('Copiado'),()=>prompt('Copia:',t));
+ else prompt('Copia:',t)}
+function pintar(){
+ const l=$('lista');l.textContent='';
+ for(const c of E.conexiones){
+  const d=document.createElement('div'),a=document.createElement('b'),b=document.createElement('div'),p=document.createElement('small');
+  d.className='con';a.textContent=c.ip+' · '+c.via;
+  b.textContent='Canal: '+(c.canal||'sin identificar')+' · '+Math.floor(c.segundos/60)+' min '+c.segundos%60+' s';
+  p.textContent=c.app;d.append(a,b,p);l.append(d)}
+ if(!E.conexiones.length)l.textContent='Nadie conectado.'}
+async function estado(){
+ try{const r=await fetch('/api/estado',{cache:'no-store'});if(!r.ok)return;E=await r.json()}
+ catch(e){$('motor').textContent='Sin conexión';return}
+ $('motor').textContent=E.motor?'Activo':'Caído';
+ $('cpu').textContent=E.cpu.toFixed(0)+' %';$('ram').textContent=E.ram.toFixed(0)+' %';
+ $('ramgb').textContent=E.ram_usada.toFixed(1)+' de '+E.ram_total.toFixed(1)+' GB';
+ $('bajada').textContent=E.bajada.toFixed(1);$('subida').textContent=E.subida.toFixed(1);
+ $('total').textContent=E.conexiones.length;
+ $('url').textContent=E.url||'No detectada';$('local').textContent=E.local;
+ $('funnel').textContent=E.funnel?'Funnel activo':'Funnel no detectado para este puerto';
+ pintar()}
+$('cUrl').onclick=()=>copiar(E.url||E.local);
+$('reiniciar').onclick=async()=>{
+ if(!confirm('¿Reiniciar el PC ahora? Se cortará todo.'))return;
+ try{const r=await fetch('/api/reiniciar',{method:'POST',headers:{'X-Panel':'1'},body:'{}'});aviso((await r.json()).msg)}
+ catch(e){aviso('Sin conexión con el servidor')}};
+(async function bucle(){await estado();setTimeout(bucle,3000)})();
+</script></body></html>
+"""
+
+
 class ProxyAceHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
@@ -504,9 +936,21 @@ class ProxyAceHandler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET(head_only=True)
 
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        finally:
+            fin_conexion(self)
+
+    def do_POST(self):
+        panel_post(self)
+
     def do_GET(self, head_only: bool = False):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
+
+        if panel_get(self, parsed, head_only):
+            return
 
         if path == "/health":
             estado = 200 if check_motor() else 503
@@ -612,6 +1056,13 @@ def main() -> None:
     ap.add_argument("--kill-conflict", action="store_true", help="cerrar proceso externo que ocupe el puerto")
     args = ap.parse_args()
 
+    # Panel: el puerto real y la clave (se muestra en la terminal, no en el log)
+    globals()["HTTP_PORT"] = args.port
+    clave = cargar_clave()
+    if os.environ.get("ACE_BG_CHILD") != "1":
+        print(f"Panel:       http://{ip_local()}:{args.port}/panel", flush=True)
+        print(f"Usuario: {USUARIO_PANEL}  Clave: {clave}", flush=True)
+
     daemonizar_si_hace_falta(args)
 
     LOCK_HANDLE = open(lock_path(), "w", encoding="utf-8")
@@ -635,6 +1086,8 @@ def main() -> None:
 
     threading.Thread(target=servidor.serve_forever, daemon=True).start()
     threading.Thread(target=limpiar_sesiones_loop, daemon=True).start()
+    threading.Thread(target=estadisticas_loop, daemon=True).start()
+    threading.Thread(target=precarga_loop, daemon=True).start()
 
     base = asegurar_tailscale(args.base, args.port)
     arrancar_motor()
